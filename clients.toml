@@ -1,0 +1,16 @@
+# Use eight ordinary cards. Change these to match the active deck before capture.
+deck = ["hog_rider", "musketeer", "cannon", "fireball", "the_log", "ice_golem", "ice_spirit", "skeletons"]
+
+[decks]
+hog26 = ["hog_rider", "musketeer", "cannon", "fireball", "the_log", "ice_golem", "ice_spirit", "skeletons"]
+logbait = ["goblin_barrel", "princess", "knight", "goblin_gang", "inferno_tower", "rocket", "the_log", "ice_spirit"]
+giant = ["giant", "minipekka", "musketeer", "minions", "bomber", "arrows", "fireball", "zap"]
+
+[nulls]
+# Confirmed via ADB on MuMu 0. Override with --package for another build.
+package = "nullsroyale.rel.free"
+language = "en"
+
+[official]
+package = "com.supercell.clashroyale"
+language = "en"

@@ -1,0 +1,7 @@
+vendor/
+runs/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.apk
+*.local.toml
