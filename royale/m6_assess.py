@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .m6_eval import match
 from .m6_owner import SMALL
+from .m6_protocol import independent_decks
 from .m6_sample import read
 
 
@@ -184,15 +185,22 @@ def assess(directory, handoff):
     if (hashlib.sha256(sample).hexdigest() != meta["sample_sha256"]
             or hashlib.sha256(data).hexdigest() != meta["predictions_sha256"]):
         raise ValueError("Manifest or predictions changed")
+    samples = [json.loads(s) for s in sample.splitlines() if s.strip()]
+    deck_count = independent_decks(handoff.parent.parent, samples, meta)
     rows = [json.loads(line) for line in data.splitlines()]
+    if any(r.get("candidate_id") != meta["candidate_id"] for r in rows):
+        raise ValueError("Predictions do not match the frozen candidate")
     predicted = {(r["game"], r["frame_id"]): r for r in rows}
     if len(rows) != len(predicted):
         raise ValueError("Duplicate predictions")
-    samples = [json.loads(s) for s in sample.splitlines() if s.strip()]
     verify_sources(handoff, samples, predicted)
     labels = (handoff / "labels.jsonl").read_bytes()
     scores = evaluate(samples, [json.loads(s) for s in labels.splitlines() if s.strip()], predicted)
     scores["labels_sha256"] = hashlib.sha256(labels).hexdigest()
+    scores["candidate_id"] = meta["candidate_id"]
+    scores["distinct_decks"] = deck_count
+    scores["sample_sha256"] = meta["sample_sha256"]
+    scores["predictions_sha256"] = meta["predictions_sha256"]
     with (directory / "scores.json").open("x", encoding="utf8") as f:
         json.dump(scores, f, indent=2, allow_nan=False)
     print(json.dumps(scores["all"], indent=2))

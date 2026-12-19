@@ -17,6 +17,11 @@ class HistoricalPlay:
     play: Play
 
 
+def battle_exit(row):
+    # Recorder encodes state=None as "error". Runner retains pending plays there.
+    return row["state"]["screen"] not in ("in_game", "error")
+
+
 def ledger(rows):
     """Consume the previous terminal before accepting a play on the same frame."""
     pending = None
@@ -27,21 +32,25 @@ def ledger(rows):
             raise ValueError("Non-increasing PTS or frame ID")
         battle = row["state"]["screen"] == "in_game"
         event = row.get("play_event")
+        action = row.get("action") or {}
+        if row["state"]["screen"] == "error":
+            if event or action.get("kind") == "play":
+                raise ValueError(f"Unpaired action or terminal on read error at {fid}")
+            continue
         if event:
             status = event["kind"]
             if (not pending or event["card"] != pending[2]["card"]
                     or status not in ("confirmed", "timeout", "unresolved")
                     or (not battle and status != "unresolved")):
                 raise ValueError(f"Unpaired historical receipt at {fid}")
-            start, at, action = pending
-            play = Play(action["hand_index"], action["tile_x"], action["tile_y"])
+            start, at, previous = pending
+            play = Play(previous["hand_index"], previous["tile_x"], previous["tile_y"])
             receipt = receipts[fid] = HistoricalPlay(event["card"], status, play)
             history.append(dict(start=start, start_pts=at, fid=fid, pts=pts,
                                 evidence=event.get("evidence"), **asdict(receipt)))
             pending = None
         if not battle and pending:
             raise ValueError(f"Missing terminal on battle exit at {fid}")
-        action = row.get("action") or {}
         if action.get("kind") == "play":
             if pending or not battle:
                 raise ValueError(f"Invalid or overlapping play at {fid}")
@@ -75,7 +84,7 @@ def correct_archive(root, summary):
         raw = (root / game / "events.jsonl").read_bytes()
         rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
         _, history = ledger(rows)
-        exits = [r["frame_id"] for r in rows if r["state"]["screen"] != "in_game"]
+        exits = [r["frame_id"] for r in rows if battle_exit(r)]
         entry = result["games"][game] = dict(events_sha256=hashlib.sha256(raw).hexdigest(),
                                              frames=len(rows), brains={})
         for brain, reports in archive.items():

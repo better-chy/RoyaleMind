@@ -22,10 +22,11 @@ from .confirmation import PendingPlay
 from .evaluation import percentile
 from .firstlight_adapter import Bridge, DecisionClock, FirstLightPolicy, encode
 from .m6_compare import attach, read_crop
-from .m6_data import TRAIN, VAL, native_box
+from .m6_data import native_box
 from .m6_owner import THRESHOLD, assign, readings
-from .m6_receipts import audit_summary, ledger
-from .m6_sample import DEV, OUT, native_rgb, read
+from .m6_protocol import BRAINS, candidate_id, partition
+from .m6_receipts import audit_summary, battle_exit, ledger
+from .m6_sample import OUT, native_rgb, read
 from .m6_tracks import consistency, pair_tracks
 from .m6_worker import ENGINE_SHA, SHAPE
 from .policies import Observation, Receipt, Session
@@ -34,7 +35,6 @@ from .state_adapter import CalibratedStateReader
 from .worker import Worker
 
 MODES = ("m53", "candidate")
-BRAINS = ("general", "active_il")
 
 
 def fingerprint(obj):
@@ -115,7 +115,8 @@ class Branch:
         timing = dict(seen=False, fid=fid, pts=pts, state_ms=(ready-start)/1e6, action_ms=None,
                       tick=None, proposal=None, inputs=None, other=None)
         if not seen:
-            self.audit.interrupt(fid)
+            if state is not None or action:
+                self.audit.interrupt(fid)
             if action:
                 self.audit.status[fid] = ("missing_state", fid, None)
             self.history.append(dict(pts=pts, units=[]))
@@ -203,13 +204,17 @@ def replay(root, game, selected, brain, bridges, infer, log, limit=None):
     deck = json.loads((root / game / "manifest.json").read_text(encoding="utf8"))["configured_deck"]
     rows = read(root / game / "events.jsonl")
     receipts, history = ledger(rows)
+    read_errors = []
     pairs, predictions = [], []
     with ExitStack() as stack:
         branches = {k: Branch(stack, game, deck, brain, bridges[k], infer if k == "candidate" else None)
                     for k in MODES}
         for row in rows:
             fid, pts = row["frame_id"], row["device_capture_s"]
-            if row["state"]["screen"] != "in_game":
+            if row["state"]["screen"] == "error":
+                read_errors.append(dict(fid=fid, pts=pts, perception_ms=row.get("perception_ms")))
+                continue
+            if battle_exit(row):
                 for branch in branches.values():
                     branch.audit.interrupt(fid)
                 continue
@@ -235,6 +240,7 @@ def replay(root, game, selected, brain, bridges, infer, log, limit=None):
         if not pairs:
             raise ValueError("No battle frames")
         report = stats(pairs)
+        report["recording_errors"] = read_errors
         report["deck"] = deck
         if limit is not None:
             # Development prefixes may end between a real play and its terminal.
@@ -245,7 +251,8 @@ def replay(root, game, selected, brain, bridges, infer, log, limit=None):
             report[k]["tracking"] = consistency(b.history)
             report[k]["audit"] = b.audit.status
         report.update(audit_summary(history, *(branches[k].audit.status for k in MODES)))
-        report["host_pass"] = limit is None and report["paired_latency_pass"] and not report["new_timeouts"]
+        report["host_pass"] = (limit is None and not read_errors
+                               and report["paired_latency_pass"] and not report["new_timeouts"])
         return report, predictions, pairs
 
 
@@ -253,25 +260,12 @@ def run(directory, handoff, python, *, dev_limit=None):
     root = handoff.parent.parent
     data = (handoff / "sample.jsonl").read_bytes()
     samples = [json.loads(line) for line in data.splitlines() if line.strip()]
-    selected = {}
-    for i, s in enumerate(samples):
-        game = s["game"]
-        if (Path(game).name != game or not game.startswith("20") or s["id"] != i
-                or s["frame_id"] in selected.setdefault(game, set())):
-            raise ValueError("Invalid sample")
-        suffix = game.split("-")[-1].casefold()
-        if suffix in ("bec209df", "db306a84"):
-            raise ValueError("Round-two games are sealed")
-        old = suffix in (*DEV, *TRAIN, *VAL)
-        if old != (dev_limit is not None):
-            raise ValueError("Development and evaluation games must remain separate")
-        selected[game].add(s["frame_id"])
-    if not selected:
-        raise ValueError("No games")
+    selected = partition(samples, dev_limit=dev_limit)
+    identity = candidate_id()
     directory.mkdir(parents=True, exist_ok=False)
     summary = dict(sample_sha256=hashlib.sha256(data).hexdigest(), input_enabled=False,
                    timing_origin="decoded_host_rgb", device_capture_verified=False,
-                   dev_limit=dev_limit, brains={})
+                   dev_limit=dev_limit, candidate_id=identity, brains={})
     with ExitStack() as stack:
         memory = SharedMemory(create=True, size=int(np.prod(SHAPE)))
         stack.callback(memory.unlink)
@@ -312,6 +306,7 @@ def run(directory, handoff, python, *, dev_limit=None):
                     combined.extend(pairs)
                     print(brain, game, "done", len(rows), flush=True)
             aggregate = stats(combined)
+            aggregate["recording_error_count"] = sum(len(r["recording_errors"]) for r in reports.values())
             aggregate["new_timeouts"] = sum(r["new_timeouts"] for r in reports.values())
             aggregate["host_pass"] = aggregate["paired_latency_pass"] and all(
                 r["host_pass"] for r in reports.values())
@@ -322,6 +317,10 @@ def run(directory, handoff, python, *, dev_limit=None):
                 raise ValueError("Different state inputs across brains")
         if dev_limit is None and len(baseline) != len(samples):
             raise ValueError("Missing held-out frames")
+        if candidate_id() != identity:
+            raise ValueError("Candidate changed during replay")
+        for row in baseline:
+            row["candidate_id"] = identity
         payload = b"".join((json.dumps(row, allow_nan=False) + "\n").encode() for row in baseline)
         (directory / "predictions.jsonl").write_bytes(payload)
         summary["predictions_sha256"] = hashlib.sha256(payload).hexdigest()

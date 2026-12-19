@@ -69,6 +69,46 @@ def test_replay_interrupts_audit_before_reentry(monkeypatch, tmp_path):
         ledger([rows[0], frame(1001, screen="unknown"), frame(1015, status="timeout")])
 
 
+@pytest.mark.parametrize("status,terminal", [("confirmed", 3), ("timeout", 4), ("unresolved", 3)])
+def test_recording_error_keeps_play_until_real_terminal(monkeypatch, tmp_path, status, terminal):
+    (tmp_path / "manifest.json").write_text('{"configured_deck":[]}')
+    exit_frame = status == "unresolved"
+    rows = [frame(1, PLAY), frame(2, screen="error"),
+            frame(terminal, status=status, screen="unknown" if exit_frame else "in_game")]
+    monkeypatch.setattr(shadow, "read", lambda _: rows)
+    rgb = Mock(return_value=None)
+    monkeypatch.setattr(shadow, "native_rgb", rgb)
+    cannon = SimpleNamespace(name="cannon", cost=3)
+    preview = SimpleNamespace(name="knight")
+
+    class FakeBranch:
+        def __init__(self, *args):
+            self.history, self.audit = [], shadow.Audit()
+
+        def step(self, image, fid, pts, receipt, action, sampled):
+            if fid != 1:
+                assert receipt.status == status
+            landed = fid == terminal and status == "confirmed"
+            state = SimpleNamespace(cards=[preview, None, preview if landed else cannon, None, None],
+                                    elixir=4 if landed else 7)
+            self.audit.step(state, fid, pts, action)
+            return timing(fid), None
+
+    monkeypatch.setattr(shadow, "Branch", FakeBranch)
+    report, _, _ = shadow.replay(tmp_path, ".", set(), "general", dict.fromkeys(shadow.MODES),
+                                 None, StringIO())
+    assert [call.args[2]["frame_id"] for call in rgb.call_args_list] == ([1] if exit_frame else [1, terminal])
+    assert report["recording_errors"] == [dict(fid=2, pts=2., perception_ms=None)]
+    assert not report["host_pass"]
+    assert report["recorded"] == {status: 1}
+    for mode in shadow.MODES:
+        assert report[mode]["audit"][1][:2] == (status, terminal)
+    with pytest.raises(ValueError, match="Missing terminal on battle exit"):
+        ledger(rows[:2] + [frame(3, screen="unknown")])
+    with pytest.raises(ValueError, match="Unpaired"):
+        ledger([rows[0], frame(2, status="unresolved", screen="error")])
+
+
 def timing(fid, seen=True, ms=43.):
     return dict(fid=fid, pts=float(fid), seen=seen, state_ms=ms, action_ms=None,
                 proposal=None, inputs=None, tick=None, other=None)
