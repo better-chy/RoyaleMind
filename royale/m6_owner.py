@@ -8,6 +8,7 @@ from .m6_compare import read_crop
 
 THRESHOLD = 0.25
 SMALL = {"bat", "skeleton"}
+NARROW = {"spear_goblin", "goblin", "princess", "minion", "guard", "ice_spirit"}
 TALL = {"balloon", "skeleton_barrel", "lava_hound", "electro_dragon", "goblin_machine"}
 BUILDINGS = {
     "cannon", "goblin_hut", "tesla", "inferno_tower", "bomb_tower", "mortar",
@@ -51,11 +52,16 @@ def distance(box, unit, position):
     height = 64 if wide or name in BUILDINGS else (58 if width >= 29 else 44)
     if name in TALL:
         height = 100
+    elif name == "princess":
+        height = 60
     elif name in {"minion", "zappy", "phoenix_egg"}:
         height = 32
     if dx > 40 or dy < 5 or abs(dy - height) > 56:
         return None
-    return 1.55 * dx + abs(dy - height) + 18 * (wide != (name in BUILDINGS))
+    # Narrow strips cluster around 21 px, normal troops around 38 px.
+    # Penalize the excess width without making a noisy crop a hard veto.
+    width_cost = 1.55 * (width - 21) if name in NARROW and width >= 29 else 0
+    return 1.55 * dx + abs(dy - height) + 18 * (wide != (name in BUILDINGS)) + width_cost
 
 
 def assign(bars, state, positions):
@@ -73,11 +79,16 @@ def assign(bars, state, positions):
             cost = distance(bar["box"], unit, positions[j]) if bar["enemy"] == enemy else None
             costs[i, j] = cost if cost is not None else 1e6
     pairs = []
-    for i, j in zip(*linear_sum_assignment(costs)):
+    solution = linear_sum_assignment(costs)
+    optimum = costs[solution].sum()
+    for i, j in zip(*solution):
         if j >= n or costs[i, j] >= 80:
             continue
-        # Do not resolve an indistinguishable pair by array order.
-        if any(abs(costs[i, j] - costs[i, k]) < 2 for k in range(n) if k != j):
+        # Reject near-ties for the whole assignment, including two strips
+        # competing for one unit. A local tie can be unique once others match.
+        alternative = costs.copy()
+        alternative[i, j] = np.inf
+        if alternative[linear_sum_assignment(alternative)].sum() - optimum < 2:
             continue
         pairs.append(dict(bars[i], unit=int(j), cost=round(float(costs[i, j]), 3)))
     return pairs

@@ -4,7 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 import hashlib
 import json
 from multiprocessing.shared_memory import SharedMemory
@@ -24,9 +24,10 @@ from .firstlight_adapter import Bridge, DecisionClock, FirstLightPolicy, encode
 from .m6_compare import attach, read_crop
 from .m6_data import TRAIN, VAL, native_box
 from .m6_owner import THRESHOLD, assign, readings
+from .m6_receipts import audit_summary, ledger
 from .m6_sample import DEV, OUT, native_rgb, read
 from .m6_tracks import consistency, pair_tracks
-from .m6_worker import SHAPE
+from .m6_worker import ENGINE_SHA, SHAPE
 from .policies import Observation, Receipt, Session
 from .scrcpy import downscale_rgb
 from .state_adapter import CalibratedStateReader
@@ -40,19 +41,18 @@ def fingerprint(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-@dataclass(frozen=True)
-class HistoricalPlay:
-    card: str
-    status: str
-    play: Play
-
-
 class Audit:
     """Re-evaluate real recorded plays, never credit a shadow proposal with a tap."""
 
     def __init__(self):
         self.pending = None
         self.status = {}
+
+    def interrupt(self, fid):
+        if self.pending:
+            start, proof = self.pending
+            self.status[start] = ("unresolved", fid, proof.evidence)
+            self.pending = None
 
     def step(self, state, fid, pts, action):
         if self.pending:
@@ -105,15 +105,19 @@ class Branch:
             self.rgb = rgb
             self.future = self.infer(rgb)
         state = self.reader.read_at(downscale_rgb(rgb), pts)
+        seen = state is not None and state.screen == ScreenName.IN_GAME
+        if not seen and self.infer:
+            self.future.result()
         ready = perf_counter_ns()
         if receipt and receipt.status == "confirmed":
             self.reader.record_play(Cards.by_name(receipt.card), receipt.play.tile_x,
                                     receipt.play.tile_y, pts)
         timing = dict(seen=False, fid=fid, pts=pts, state_ms=(ready-start)/1e6, action_ms=None,
                       tick=None, proposal=None, inputs=None, other=None)
-        if state is None or state.screen != ScreenName.IN_GAME:
-            if self.infer:
-                self.future.result()
+        if not seen:
+            self.audit.interrupt(fid)
+            if action:
+                self.audit.status[fid] = ("missing_state", fid, None)
             self.history.append(dict(pts=pts, units=[]))
             return timing, dict(seen=False, units=[], direct=[], legacy=[])
         timing["seen"] = True
@@ -155,18 +159,25 @@ def choice(item):
 
 
 def stats(pairs):
-    result = {}
+    for pair in pairs:
+        a, b = pair["m53"], pair["candidate"]
+        if (a["fid"], a["pts"]) != (b["fid"], b["pts"]):
+            raise ValueError("Unpaired frames")
+    paired = [p for p in pairs if all(p[k]["seen"] for k in MODES)]
+    result = dict(paired_states=len(paired), complete_pairs=bool(pairs) and len(paired) == len(pairs))
     for mode in MODES:
-        rows = [pair[mode] for pair in pairs]
+        rows = [pair[mode] for pair in paired]
+        failed = [p[mode]["state_ms"] for p in pairs if not p[mode]["seen"]]
         decisions = [r for r in rows if r["proposal"]]
-        result[mode] = dict(frames=len(rows), scored=len(decisions),
+        result[mode] = dict(frames=len(pairs), scored=len(decisions),
+                            missing_state=len(failed), failure_ms=percentile(failed),
+                            unpaired_success=len(pairs)-len(rows)-len(failed),
                             actions=Counter(r["proposal"]["kind"] for r in decisions),
                             state_ms=percentile([r["state_ms"] for r in rows]),
                             action_ms=percentile([r["action_ms"] for r in decisions]),
                             over350=sum(r["action_ms"] > 350 for r in decisions))
-    both = [(p["m53"], p["candidate"]) for p in pairs]
-    if any((a["fid"], a["pts"], a["tick"], bool(a["proposal"])) !=
-           (b["fid"], b["pts"], b["tick"], bool(b["proposal"])) for a, b in both):
+    both = [(p["m53"], p["candidate"]) for p in paired]
+    if any((a["tick"], bool(a["proposal"])) != (b["tick"], bool(b["proposal"])) for a, b in both):
         raise ValueError("Unpaired decisions")
     result["ticks"] = sum(a["tick"] is not None for a, b in both)
     result["changed_input"] = sum(a["inputs"] != b["inputs"] for a, b in both)
@@ -175,37 +186,40 @@ def stats(pairs):
                                    for a, b in both if a["proposal"])
     result["new_over350"] = sum(a["action_ms"] <= 350 < b["action_ms"]
                                 for a, b in both if a["proposal"])
+    eligible = result["complete_pairs"] and not result["new_over350"]
     for field in ("state_ms", "action_ms"):
-        if result["m53"][field]:
-            result[field + "_p95_ratio"] = result["candidate"][field]["p95"] / result["m53"][field]["p95"]
+        values = [p for p in paired if p["m53"][field] is not None]
+        ratio = None
+        if values:
+            a, b = (float(np.percentile([p[k][field] for p in values], 95)) for k in MODES)
+            ratio = b / a if a else None
+        result[field + "_p95_ratio"] = ratio
+        eligible = eligible and ratio is not None and ratio <= 1.1
+    result["paired_latency_pass"] = eligible
     return result
 
 
 def replay(root, game, selected, brain, bridges, infer, log, limit=None):
     deck = json.loads((root / game / "manifest.json").read_text(encoding="utf8"))["configured_deck"]
-    rows = [r for r in read(root / game / "events.jsonl") if r["state"]["screen"] == "in_game"]
-    pending = None
-    pairs, predictions, receipts = [], [], []
+    rows = read(root / game / "events.jsonl")
+    receipts, history = ledger(rows)
+    pairs, predictions = [], []
     with ExitStack() as stack:
         branches = {k: Branch(stack, game, deck, brain, bridges[k], infer if k == "candidate" else None)
                     for k in MODES}
-        for i, row in enumerate(rows[:limit]):
+        for row in rows:
             fid, pts = row["frame_id"], row["device_capture_s"]
-            if i and (pts <= rows[i-1]["device_capture_s"] or fid <= rows[i-1]["frame_id"]):
-                raise ValueError("Non-increasing PTS or frame ID")
+            if row["state"]["screen"] != "in_game":
+                for branch in branches.values():
+                    branch.audit.interrupt(fid)
+                continue
+            i = len(pairs)
+            if limit is not None and i >= limit:
+                break
             rgb = native_rgb(root, game, row)
-            event, action = row.get("play_event"), row.get("action")
-            receipt = None
-            if event:
-                if not pending or event["card"] != pending["card"]:
-                    raise ValueError(f"Unpaired historical receipt at {game}/{fid}")
-                receipt = HistoricalPlay(event["card"], event["kind"],
-                    Play(pending["hand_index"], pending["tile_x"], pending["tile_y"]))
-                receipts.append(dict(fid=fid, pts=pts, **asdict(receipt)))
-                pending = None
-            if (action or {}).get("kind") == "play":
-                pending = action
-            else:
+            receipt = receipts.get(fid)
+            action = row.get("action")
+            if (action or {}).get("kind") != "play":
                 action = None
             times, pred = {}, {}
             for mode in MODES if i % 2 == 0 else reversed(MODES):
@@ -218,16 +232,20 @@ def replay(root, game, selected, brain, bridges, infer, log, limit=None):
                 predictions.append(dict(game=game, frame_id=fid, pts=pts, recorded=recorded, **pred))
             if i % 200 == 0:
                 print(brain, game, i, len(rows), flush=True)
+        if not pairs:
+            raise ValueError("No battle frames")
         report = stats(pairs)
-        report.update(deck=deck, history=receipts, recorded=Counter(r["status"] for r in receipts))
+        report["deck"] = deck
+        if limit is not None:
+            # Development prefixes may end between a real play and its terminal.
+            starts = {p["m53"]["fid"] for p in pairs}
+            history = [r for r in history if r["start"] in starts]
         for k, b in branches.items():
+            b.audit.interrupt(pairs[-1][k]["fid"])
             report[k]["tracking"] = consistency(b.history)
             report[k]["audit"] = b.audit.status
-            report[k]["missing_state"] = sum(not p[k]["seen"] for p in pairs)
-        a, b = [v.audit.status for v in branches.values()]
-        report["changed_receipt"] = sum(a.get(k) != b.get(k) for k in a.keys() | b.keys())
-        report["new_timeouts"] = sum(v[0] == "timeout" and a.get(k, (None,))[0] != "timeout"
-                                     for k, v in b.items())
+        report.update(audit_summary(history, *(branches[k].audit.status for k in MODES)))
+        report["host_pass"] = limit is None and report["paired_latency_pass"] and not report["new_timeouts"]
         return report, predictions, pairs
 
 
@@ -241,7 +259,10 @@ def run(directory, handoff, python, *, dev_limit=None):
         if (Path(game).name != game or not game.startswith("20") or s["id"] != i
                 or s["frame_id"] in selected.setdefault(game, set())):
             raise ValueError("Invalid sample")
-        old = game.split("-")[-1] in (*DEV, *TRAIN, *VAL)
+        suffix = game.split("-")[-1].casefold()
+        if suffix in ("bec209df", "db306a84"):
+            raise ValueError("Round-two games are sealed")
+        old = suffix in (*DEV, *TRAIN, *VAL)
         if old != (dev_limit is not None):
             raise ValueError("Development and evaluation games must remain separate")
         selected[game].add(s["frame_id"])
@@ -249,6 +270,7 @@ def run(directory, handoff, python, *, dev_limit=None):
         raise ValueError("No games")
     directory.mkdir(parents=True, exist_ok=False)
     summary = dict(sample_sha256=hashlib.sha256(data).hexdigest(), input_enabled=False,
+                   timing_origin="decoded_host_rgb", device_capture_verified=False,
                    dev_limit=dev_limit, brains={})
     with ExitStack() as stack:
         memory = SharedMemory(create=True, size=int(np.prod(SHAPE)))
@@ -260,6 +282,8 @@ def run(directory, handoff, python, *, dev_limit=None):
             [str(python), "-B", "-u", "-m", "royale.m6_worker", memory.name],
             OUT.parents[1], "M6", timeout=10)))
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        if worker.info.get("engine") != ENGINE_SHA:
+            raise ValueError("Unexpected worker engine")
         summary.update(worker.info)
 
         def infer(rgb):
@@ -287,7 +311,11 @@ def run(directory, handoff, python, *, dev_limit=None):
                     predictions.extend(rows)
                     combined.extend(pairs)
                     print(brain, game, "done", len(rows), flush=True)
-            reports["all"] = stats(combined)
+            aggregate = stats(combined)
+            aggregate["new_timeouts"] = sum(r["new_timeouts"] for r in reports.values())
+            aggregate["host_pass"] = aggregate["paired_latency_pass"] and all(
+                r["host_pass"] for r in reports.values())
+            reports["all"] = aggregate
             if baseline is None:
                 baseline = predictions
             elif predictions != baseline:

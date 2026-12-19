@@ -43,10 +43,11 @@ def engine_bytes(path, expected):
     # Ultralytics opens weights lazily. Verify the very buffer TRT will consume,
     # including its length-prefixed JSON header, against the original manifest.
     data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != expected:
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != expected:
         raise ValueError(f"Engine changed before load: {path}")
     offset = 4 + int.from_bytes(data[:4], "little")
-    return json.loads(data[4:offset]), data[offset:]
+    return json.loads(data[4:offset]), data[offset:], actual
 
 
 def predictor_for(path, expected):
@@ -61,7 +62,7 @@ def predictor_for(path, expected):
 
     class VerifiedEngine(TensorRTBackend):
         def load_model(self, weight):
-            meta, plan = engine_bytes(path, expected)
+            meta, plan, actual = engine_bytes(path, expected)
             self.apply_metadata(meta)
             self.names = {int(k): v for k, v in self.names.items()}
             self.logger = trt.Logger(trt.Logger.ERROR)
@@ -69,6 +70,7 @@ def predictor_for(path, expected):
             engine = self.model = self.runtime.deserialize_cuda_engine(plan)
             if engine is None:
                 raise RuntimeError("TRT rejected engine")
+            self.engine_sha = actual
             self.bindings = {}
             self.output_names = []
             for i in range(engine.num_io_tensors):

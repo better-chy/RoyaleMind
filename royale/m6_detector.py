@@ -30,17 +30,22 @@ def predict(model, image, torch, *, predictor=None):
 class Detector:
     """Reuse one Ultralytics predictor. An engine failure disables it for this run."""
 
-    def __init__(self, name, yolo, torch, engines=None, *, strict=False):
+    def __init__(self, name, yolo, torch, engines=None, *, strict=False, expected_engine_sha=None):
         self.pt = weights(name)
         self.yolo = yolo
         self.torch = torch
         self.strict = strict
         self.trt = engines is not None
+        self.engine_sha = None
+        if expected_engine_sha is not None and not (self.trt and strict):
+            raise ValueError("Frozen inference requires a strict engine")
         self.checked = False
         if self.trt:
             try:
                 path, digest = engine_path(name, engines)
-                self.predictor = predictor_for(path, digest)
+                if expected_engine_sha is not None and digest != expected_engine_sha:
+                    raise ValueError("Frozen engine changed")
+                self.predictor = predictor_for(path, expected_engine_sha or digest)
                 self.model = yolo(str(path), task="detect")
             except Exception as error:
                 if strict:
@@ -52,6 +57,7 @@ class Detector:
     def _fallback(self, error):
         # Quarantine first. A failed .pt load must never expose the old engine.
         self.model = None
+        self.engine_sha = None
         self.checked = False
         warnings.warn(f"TensorRT disabled, using {self.pt}: {error}", RuntimeWarning)
         self.model = self.yolo(str(self.pt))
@@ -66,7 +72,9 @@ class Detector:
             row = predict(self.model, image, self.torch, predictor=self.predictor)
             # The engine and its execution context are lazy-loaded on first use.
             if not self.checked:
-                check_backend(self.model.predictor.model.backend)
+                backend = self.model.predictor.model.backend
+                check_backend(backend)
+                self.engine_sha = backend.engine_sha
                 self.checked = True
             return row
         except Exception as error:

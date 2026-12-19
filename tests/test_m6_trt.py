@@ -127,6 +127,51 @@ def test_swap_before_first_load(monkeypatch, tmp_path, strict):
         assert not det.trt and det(2) == "original"
 
 
+def test_frozen_engine_rejects_replaced_manifest_and_plan(monkeypatch, tmp_path):
+    import sys
+
+    monkeypatch.setattr(m6_trt, "OUT", tmp_path)
+    monkeypatch.setitem(sys.modules, "tensorrt", SimpleNamespace(__version__="10"))
+    pt = m6_trt.weights("yolo26s")
+    pt.parent.mkdir(parents=True)
+    pt.write_bytes(b"checkpoint")
+    path = tmp_path / "yolo26s.engine"
+
+    def replace(header):
+        path.write_bytes(len(header).to_bytes(4, "little") + header + b"plan")
+        info = dict(weights=m6_trt.digest(pt), engine=m6_trt.digest(path), tensorrt="10")
+        path.with_suffix(".json").write_text(json.dumps(info))
+        return info["engine"]
+
+    pin = replace(b"{}")
+    assert m6_trt.engine_bytes(path, pin) == ({}, b"plan", pin)
+    monkeypatch.setattr(m6_detector, "predictor_for", lambda *args: args)
+    yolo = Mock()
+    det = m6_detector.Detector("yolo26s", yolo, None, tmp_path, strict=True, expected_engine_sha=pin)
+    assert replace(b"{} ") != pin
+    with pytest.raises(ValueError, match="before load"):
+        m6_trt.engine_bytes(*det.predictor)
+    with pytest.raises(ValueError, match="Frozen engine changed"):
+        m6_detector.Detector("yolo26s", yolo, None, tmp_path, strict=True, expected_engine_sha=pin)
+    assert yolo.call_count == 1
+
+
+def test_shadow_worker_requires_loaded_digest_after_warmup(monkeypatch, capsys):
+    from royale import m6_worker as worker
+
+    detector = Mock(engine_sha="different")
+    factory = Mock(return_value=detector)
+    monkeypatch.setattr(worker, "Detector", factory)
+    monkeypatch.setattr(worker, "setup", lambda: ("yolo", "torch"))
+    shared = SimpleNamespace(buf=bytearray(int(np.prod(worker.SHAPE))))
+    with pytest.raises(ValueError, match="loaded engine"):
+        worker.run(shared)
+    factory.assert_called_once_with(worker.MODEL, "yolo", "torch", worker.ENGINES,
+                                    strict=True, expected_engine_sha=worker.ENGINE_SHA)
+    assert detector.call_count == 20
+    assert not capsys.readouterr().out
+
+
 def test_dev_manifest_rejects_duplicate_and_diagnostic_drift(monkeypatch, tmp_path):
     from royale import m6_sample as sample
 

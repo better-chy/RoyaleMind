@@ -4,10 +4,8 @@ import argparse
 from collections import Counter
 import hashlib
 import json
-from math import sqrt
+from math import fsum, sqrt
 from pathlib import Path
-
-import numpy as np
 
 from .m6_eval import match
 from .m6_owner import SMALL
@@ -84,14 +82,15 @@ def add_frame(counts, errors, truth, predictions, units, indices, drops):
 def summarize(counts, errors):
     coverage = rate(counts["correct_core"], counts["core"])
     accuracy = rate(counts["correct"], counts["direct"])
-    mae = {k: dict(n=len(v), pp=round(100*float(np.mean(v)), 4) if v else None)
-           for k, v in errors.items()}
+    means = {k: fsum(v) / len(v) if v else None for k, v in errors.items()}
+    mae = {k: dict(n=len(errors[k]), pp=round(100*v, 4) if v is not None else None)
+           for k, v in means.items()}
     return dict(counts=dict(counts), coverage=coverage, accuracy=accuracy,
                 known_coverage=rate(counts["correct_core"], counts["core"]-counts["unknown_core"]),
                 known_accuracy=rate(counts["correct"], counts["direct"]-counts["direct_unknown_owner"]),
                 mae=mae, enough=counts["frames"] >= 200 and counts["core"] >= 200,
                 point_targets=bool((coverage["rate"] or 0) >= .95 and (accuracy["rate"] or 0) >= .99
-                                   and mae["direct"]["n"] and mae["direct"]["pp"] <= 5))
+                                   and means["direct"] is not None and means["direct"] <= .05))
 
 
 def evaluate(samples, labels, predicted):

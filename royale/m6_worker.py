@@ -10,7 +10,6 @@ import numpy as np
 
 from .m6_detector import Detector
 from .m6_train import setup
-from .m6_trt import digest
 from .m6_sample import OUT
 
 MODEL = "yolo26s"
@@ -24,12 +23,12 @@ def run(shared):
     rgb = np.ndarray(SHAPE, dtype=np.uint8, buffer=shared.buf)
     with redirect_stdout(sys.stderr):
         yolo, torch = setup()
-        if digest(ENGINES / f"{MODEL}.engine") != ENGINE_SHA:
-            raise ValueError("Frozen engine changed")
-        detector = Detector(MODEL, yolo, torch, ENGINES, strict=True)
+        detector = Detector(MODEL, yolo, torch, ENGINES, strict=True, expected_engine_sha=ENGINE_SHA)
         for _ in range(20):
             detector(cv2.cvtColor(rgb[64:1024], cv2.COLOR_RGB2BGR))
-    print(json.dumps(dict(v=1, id=0, engine=ENGINE_SHA)), flush=True)
+    if detector.engine_sha != ENGINE_SHA:
+        raise ValueError("Unexpected loaded engine")
+    print(json.dumps(dict(v=1, id=0, engine=detector.engine_sha)), flush=True)
     for line in sys.stdin:
         msg = json.loads(line)
         with redirect_stdout(sys.stderr):

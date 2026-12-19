@@ -27,6 +27,14 @@ def test_direct_requires_identity_and_known_owner():
     assert report["mae"]["cache"]["pp"] == 10 and not report["enough"]
 
 
+@pytest.mark.parametrize("error,passes", [(.05, True), (.0500004, False)])
+def test_mae_gate_before_display_rounding(error, passes):
+    counts = Counter(frames=200, correct=200, correct_core=200, core=200, direct=200)
+    report = summarize(counts, {"direct": [error]*200})
+    assert report["mae"]["direct"]["pp"] == 5.
+    assert report["point_targets"] is passes
+
+
 def test_owner_order_is_not_assumed():
     u = dict(name="knight", x=2, y=3, enemy=False)
     event = dict(allies=[dict(name=n, tile_x=2, tile_y=3) for n in ("witch", "knight")], enemies=[])
@@ -44,7 +52,34 @@ def test_association_is_one_to_one_and_rejects_ties_and_wrong_side():
     assert not assign([bar], state, [(2, 1), (4, 4), (7, 14)])
     positions = [(7, 14), (7.9, 14), (7, 14)]
     second = dict(bar, box=[x-14, y-63, x+24, y-53])
+    # The original forced pair costs 78.61 vs 80 for leaving one unmatched.
+    assert not assign([bar, second], state, positions)
+    second = dict(bar, box=[x-10, y-63, x+28, y-53])
     assert [p["unit"] for p in assign([bar, second], state, positions)] == [1, 0]
+
+
+def test_medium_strip_prefers_musketeer_over_overlapping_minion():
+    def unit(name):
+        return SimpleNamespace(unit=SimpleNamespace(name=name))
+
+    state = SimpleNamespace(allies=[unit("minion"), unit("musketeer")], enemies=[])
+    x, y = MUMU_FULLSCREEN.tile_to_device_xy(7, 14)
+    bar = dict(box=[x+6, y-50, x+44, y-40], enemy=False, hp=.4)
+    assert assign([bar], state, [(7, 14)]*2)[0]["unit"] == 1
+
+
+def test_global_margin_handles_competing_bars_and_forced_matches(monkeypatch):
+    # Both strips have just one equally good owner, so neither may claim it.
+    state = SimpleNamespace(allies=[0], enemies=[])
+    bars = [dict(box=row, enemy=False) for row in ([10, 10], [11, 50])]
+    monkeypatch.setattr("royale.m6_owner.distance", lambda box, unit, pos: box[unit])
+    assert not assign(bars, state, [None])
+    assert not assign(bars[::-1], state, [None])
+    # The second strip forces the first to take unit 1 despite its row tie.
+    state.allies.append(1)
+    assert [p["unit"] for p in assign(bars, state, [None, None])] == [1, 0]
+    bars[1]["box"] = [17, 18]
+    assert not assign(bars, state, [None, None])
 
 
 def test_missed_frame_keeps_denominator_and_legacy_is_separate():
@@ -71,7 +106,7 @@ def test_missed_frame_keeps_denominator_and_legacy_is_separate():
 def test_shadow_pairing_and_deadlines():
     from royale.m6_shadow import stats
 
-    base = dict(fid=1, pts=2., tick=90, state_ms=10., action_ms=100.,
+    base = dict(fid=1, pts=2., seen=True, tick=90, state_ms=10., action_ms=100.,
                 proposal=dict(kind="wait"), inputs="old", other="same")
     trt = dict(base, inputs="new", action_ms=351., proposal=dict(kind="play", card="knight"))
     result = stats([dict(m53=base, candidate=trt)])
