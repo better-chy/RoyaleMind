@@ -9,7 +9,9 @@ import sys
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "vendor/fl_deps"), str(ROOT / "vendor/firstlight")]
+sys.path[:0] = [str(ROOT / "vendor/fl_deps"), str(ROOT / "vendor/firstlight"), str(ROOT)]
+from royale.combat import TargetTracker, character_rules
+from royale.deployments import LiveDeployments
 # Some Windows torch wheels lack this vendored Python file. Local process only.
 import importlib.util
 
@@ -33,12 +35,15 @@ from native_runner.contracts import (
     TimeStateV1,
     TowerStateV1,
 )
+from native_runner.training.card_features import LEVEL_11_MULTIPLIER_PERCENT
 from native_runner.training.v4.factory import production_semantic_bundle, build_episode_tensorizer_v4
 from native_runner.training.v4.policy_session import PolicySessionV4, load_policy_v4
 from native_runner.training.v4.expert import FIRST_POLICY_DECISION_TICK, POLICY_DECISION_TICKS
 
 RULES = hashlib.sha256(b"mumu-public-v1").hexdigest()
 ALIASES = dict(
+    furnace="Furnace_rework",
+    rune_giant="GiantBuffer",
     ice_golem="IceGolemite",
     ice_spirit="IceSpirits",
     fire_spirit="FireSpirits",
@@ -131,7 +136,8 @@ def placement(cid, lanes, buildings, form, bits):
 
 
 class Episode:
-    def __init__(self, match, deck, probe):
+    def __init__(self, match, deck, probe, sample=False, live=False):
+        self.live = LiveDeployments() if live else None
         self.match = str(match)
         self.probe = probe
         ids = tuple(map(card, deck))
@@ -144,7 +150,8 @@ class Episode:
         )
         tensorizer = build_episode_tensorizer_v4(self.config, actor_owner=0)
         tensorizer.tracker = PublicView()
-        self.session = PolicySessionV4(loaded.model, tensorizer, device="cuda")
+        self.session = PolicySessionV4(loaded.model, tensorizer, device="cuda", sample=sample)
+        self.targets = TargetTracker()
         self.last = -1
         self.born = {}
         self.hp = {}
@@ -182,7 +189,7 @@ class Episode:
             )
         return tuple(towers), tuple(lanes)
 
-    def scene(self, game, tick):
+    def scene(self, game, tick, towers):
         entities, blocks, missing = [], [], []
         for u in game["units"]:
             name = u["name"]
@@ -201,7 +208,9 @@ class Episode:
             eid = u["entity_id"] + 100
             born = self.born.setdefault(eid, tick)
             ratio = u["hp_ratio"] if self.probe != "no_hp" else None
-            full = (spec.hitpoints if spec else None) or 1.0
+            _, full = UNIT_RULES.get(gid, (None, None))
+            if not full:
+                ratio = None
             entities.append(
                 EntityStateV1(
                     eid,
@@ -215,6 +224,21 @@ class Episode:
                     max_hitpoints=full if ratio is not None else None,
                 )
             )
+        if self.probe not in ("targets", "no_targets"):
+            entities = self.targets.update(tick, entities, towers, UNIT_RULES)
+        if self.probe != "no_flights":
+            for f in game.get("flights", ()):
+                # FireballSpell and LogProjectileRolling in pinned projectiles.json.gz.
+                gid = {"fireball": 10000000, "the_log": 10000032}.get(f["name"])
+                if gid is None:
+                    continue
+                cid = card(f["name"])
+                entities.append(EntityStateV1(
+                    800000 + f["entity_id"], int(f["enemy"]), cid, "projectile",
+                    (round(1000*(f["x"]+.5)), round(1000*(f["y"]+.5))),
+                    native_data_global_id=gid,
+                    # RGB evidence cannot claim simulator runtime provenance.
+                ))
         if self.probe == "targets":
             # Deliberately noisy proximity heuristic, never a ground-truth target.
             for i, u in enumerate(entities):
@@ -242,7 +266,7 @@ class Episode:
 
     def observation(self, tick, game, masks):
         towers, lanes = self.towers(game)
-        entities, blocks, missing = self.scene(game, tick)
+        entities, blocks, missing = self.scene(game, tick, towers)
         slots, runtime, placements = {}, {}, {}
         for i, c in enumerate(game["cards"][1:]):
             cid = card(c["base_id"])
@@ -310,7 +334,7 @@ class Episode:
             metadata=dict(cycle=tuple(map(card, opp["cycle"])), estimate=opp["elixir"]),
         ), missing
 
-    def step(self, tick, game, masks):
+    def step(self, tick, game, masks, receipt=None, allow_play=True):
         if tick <= self.last or tick % POLICY_DECISION_TICKS:
             raise ValueError("Nonmonotonic or off-grid tick")
         obs, missing = self.observation(tick, game, masks)
@@ -322,13 +346,36 @@ class Episode:
         if tick < FIRST_POLICY_DECISION_TICK:
             self.session.tensorizer.tensorize(obs, validate=False)
             return dict(actions=[], skipped="warmup")
+        candidates = list(obs.action_mask.placement_masks)
+        continuation, details = None, {}
+        if self.live:
+            continuation, details = self.live.process(
+                self.session.tensorizer, game, obs.action_mask.placement_masks, receipt, allow_play
+            )
+            if continuation is not None:
+                # Keep the observation clock moving while finishing the
+                # preceding turn. Do not sample a competing deployment.
+                locked = replace(obs.action_mask, kinds={"wait": True, "play_card": False},
+                                 hand_slots=(False,) * 4, placement_masks={})
+                obs = replace(obs, action_mask=locked)
         result = self.session.decide(obs)
         actions = [
             [a.hand_slot, *a.target_grid] for a in result.decoded.actions if a.kind.value == "play_card"
         ]
+        if self.live:
+            if continuation is not None:
+                if actions:
+                    raise ValueError("V4 returned an action while locked")
+                actions = [continuation]
+            else:
+                self.live.stage(self.session.tensorizer, tick, game, actions)
         return dict(
+            **details,
             actions=actions,
-            candidates=list(obs.action_mask.placement_masks),
+            candidates=candidates,
+            targets=sum(u.visible_target is not None for u in obs.entities),
+            projectiles=sum(u.entity_kind == "projectile" for u in obs.entities),
+            hp_observed=sum(u.hitpoints is not None for u in obs.entities),
             forward_ms=result.inference_ms,
             unmapped=missing,
             allocated_mib=torch.cuda.max_memory_allocated() / 2**20,
@@ -346,6 +393,8 @@ if __name__ == "__main__":
     bundle = production_semantic_bundle()
     SPECS = bundle.card_specs
     CHARACTERS = {key(name): gid for gid, name in bundle.entity_archetype_catalog.character_global_ids}
+    UNIT_RULES = character_rules(ROOT / "vendor/firstlight", bundle.entity_archetype_catalog.character_global_ids,
+                                 LEVEL_11_MULTIPLIER_PERCENT)
     SINGLE = {
         key(s.summoned_forms[0]): cid
         for cid, s in SPECS.items()
@@ -370,11 +419,13 @@ if __name__ == "__main__":
         op, seq, match = msg["op"], msg["id"], str(msg["match"])
         if op == "start":
             CARDS = msg["card_ids"]
-            episode = Episode(match, msg["deck"], msg["probe"])
+            sampling = msg.get("sample", False)
+            episode = Episode(match, msg["deck"], msg["probe"], sampling, msg.get("live", False))
+            startup = {}
             if not warmed:
                 # Capture the CUDA graph before attaching a live shadow. The throwaway
                 # session cannot seed the real LSTM, public memory or previous action.
-                warm = Episode("warmup", msg["deck"], "base")
+                warm = Episode("warmup", msg["deck"], "base", sampling)
                 sample = dict(
                     towers={
                         n: {"hp": None}
@@ -398,9 +449,10 @@ if __name__ == "__main__":
                 warm.session.end_episode()
                 del warm
                 warmed = True
-                send(seq, cold_ms=cold)
-            else:
-                send(seq)
+                startup["cold_ms"] = cold
+            if sampling:
+                torch.manual_seed(msg["seed"])
+            send(seq, **startup)
         elif episode is None or match != episode.match:
             raise ValueError("Wrong episode")
         elif op == "end":
@@ -408,6 +460,8 @@ if __name__ == "__main__":
             episode = None
             send(seq)
         elif op == "step":
-            send(seq, match=match, tick=msg["tick"], **episode.step(msg["tick"], msg["game"], msg["masks"]))
+            send(seq, match=match, tick=msg["tick"], **episode.step(
+                msg["tick"], msg["game"], msg["masks"], msg.get("receipt"), msg.get("allow_play", True)
+            ))
         else:
             raise ValueError(op)

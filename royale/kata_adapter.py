@@ -14,7 +14,7 @@ from .bars import extract_bars
 
 ROOT = Path(__file__).resolve().parents[1]
 VENDOR = ROOT / "vendor/katacr"
-FEATURE_VERSION = "rgb-bar1-tower-centers-v2"
+FEATURE_VERSION = "rgb-bar2-tower-centers-v3"
 # Modal sprite centres in golem_ai replays (top-down). These cells only
 # describe model observations. Placement and clicks use the game grid.
 TOWER_CELLS = {

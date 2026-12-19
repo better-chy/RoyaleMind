@@ -13,11 +13,14 @@ from loguru import logger
 
 from .evaluation import restore, percentile
 from .firstlight_adapter import FirstLightPolicy, DecisionClock, COMMIT
-from .m5_frames import ROOT, GAMES, deck, native
+from .m5_frames import ROOT, GAMES, HOLDOUT, deck, native
 from .policies import Observation, Receipt, Session, make_policy
 
 POLICIES = ("crbab", "katacr", "general", "active_il", "no_hp", "targets", "projectile")
 OUTPUT = ROOT / "m5_probe"
+FRAMES = ROOT / "m5_frames"
+EXPERIMENTS = ("general_sample", "active_il_sample", "no_targets", "no_flights")
+EXTENDED = ("general", "active_il", "general_sample", "active_il_sample", "katacr")
 
 
 def run(name):
@@ -28,8 +31,9 @@ def run(name):
     else:
         policy = FirstLightPolicy(
             configured,
-            "active_il" if name == "active_il" else "general",
-            probe=name if name in POLICIES[4:] else "base",
+            "active_il" if name.startswith("active_il") else "general",
+            sample=name.endswith("_sample"),
+            probe=name if name in (*POLICIES[4:], "no_targets", "no_flights") else "base",
         )
     path = OUTPUT / (name + ".jsonl")
     tmp = path.with_suffix(".tmp")
@@ -39,7 +43,7 @@ def run(name):
                 raise ValueError(game)
             session.start(game)
             clock = DecisionClock()
-            lines = (ROOT / "m5_frames" / (game + ".jsonl")).read_text().splitlines()
+            lines = (FRAMES / (game + ".jsonl")).read_text().splitlines()
             for line in lines:
                 row = json.loads(line)
                 fid = row["frame_id"]
@@ -54,6 +58,8 @@ def run(name):
                     continue
                 if not item or item.get("skipped") or item.get("tick", tick) != tick:
                     raise ValueError(f"Clock disagreement {game}/{fid}")
+                item["elixir"] = state.vision.elixir
+                item["pts"] = row["device_capture_s"]
                 if "candidates" in item:
                     item["candidate_cards"] = [hand_card(state, int(i)).name for i in item["candidates"]]
                 if item["kind"] != "wait":
@@ -65,9 +71,27 @@ def run(name):
             session.end("recording_end")
             out.flush()
             print(name, game, "done", flush=True)
-        info = getattr(getattr(policy, "bridge", None), "info", {})
+        info = dict(getattr(getattr(policy, "bridge", None), "info", {}))
+        if isinstance(policy, FirstLightPolicy):
+            info.update(variant=policy.variant, sample=policy.sample, seed=policy.seed)
         (OUTPUT / (name + ".json")).write_text(json.dumps(info, indent=2))
     tmp.replace(path)
+
+
+def full_wait(items):
+    """Longest uninterrupted full-elixir wait with a legal candidate."""
+    start = previous = None
+    longest = 0.
+    for item in items:
+        now = item.get("pts")
+        if now is None or item.get("elixir") != 10 or not item.get("candidates") or item["kind"] != "wait":
+            start = previous = None
+            continue
+        if start is None or now <= previous or now-previous > .55:
+            start = now
+        longest = max(longest, now-start)
+        previous = now
+    return round(longest, 3)
 
 
 def stats(items):
@@ -80,6 +104,9 @@ def stats(items):
     )
     return dict(
         scored=len(items),
+        longest_full_wait_s=full_wait(items) if any("candidates" in i and "pts" in i for i in items) else None,
+        targets=sum(i.get("targets", 0) for i in items),
+        projectiles=sum(i.get("projectiles", 0) for i in items),
         attempts=len(attempts),
         waits=len(items) - len(attempts),
         exceptions=sum(i["kind"] == "error" for i in items),
@@ -104,10 +131,10 @@ def stats(items):
     )
 
 
-def report():
+def report(names=POLICIES):
     result = dict(commit=COMMIT, input_enabled=False, sources={}, policies={}, perturbations={})
     for g in GAMES:
-        data = (ROOT / "m5_frames" / (g + ".jsonl")).read_bytes()
+        data = (FRAMES / (g + ".jsonl")).read_bytes()
         games = [json.loads(l)["state"]["vision"] for l in data.splitlines()]
         units = [u for game in games for u in game["units"]]
         result["sources"][g] = dict(
@@ -115,6 +142,8 @@ def report():
             frames=len(games),
             entities=len(units),
             hp=sum(u["hp_ratio"] is not None for u in units),
+            hp_sources={side: Counter(u.get("hp_source", "legacy") for u in units if u["enemy"] == enemy)
+                        for side, enemy in (("enemy", True), ("ally", False))},
             ids=len({u["entity_id"] for u in units}),
             opponent=games[-1]["opponent"],
         )
@@ -123,7 +152,7 @@ def report():
     eligible = set()
     for g in GAMES:
         clock = DecisionClock()
-        for line in (ROOT / "m5_frames" / (g + ".jsonl")).read_text().splitlines():
+        for line in (FRAMES / (g + ".jsonl")).read_text().splitlines():
             row = json.loads(line)
             state = restore(row["state"])
             tick = clock.sample(state.vision)
@@ -135,23 +164,31 @@ def report():
     def choice(i):
         return i.get("card"), i.get("tile_x"), i.get("tile_y")
 
-    for name in POLICIES:
+    baselines = {}
+    for name in names:
         rows = [json.loads(l) for l in (OUTPUT / (name + ".jsonl")).read_text().splitlines()]
         order = [(r["game"], r["frame"], r["tick"]) for r in rows]
         if len(order) != len(eligible) or set(order) != eligible or (keys is not None and order != keys):
             raise ValueError("Unpaired observations")
         keys = order
         items = [r["item"] for r in rows]
-        result["policies"][name] = dict(
-            info=json.loads((OUTPUT / (name + ".json")).read_text()),
-            all=stats(items),
-            by_game={g: stats([r["item"] for r in rows if r["game"] == g]) for g in GAMES},
+        by_game = {g: stats([r["item"] for r in rows if r["game"] == g]) for g in GAMES}
+        overall = stats(items)
+        # A replay boundary always ends a wait, even with adjacent device PTS.
+        overall["longest_full_wait_s"] = max(
+            (v["longest_full_wait_s"] for v in by_game.values() if v["longest_full_wait_s"] is not None),
+            default=None,
         )
-        if name == "general":
-            baseline = items
-        if name in POLICIES[4:]:
-            pairs = list(zip(baseline, items, strict=True))
+        result["policies"][name] = dict(
+            info=json.loads((OUTPUT / (name + ".json")).read_text()), all=overall, by_game=by_game,
+        )
+        if name in ("general", "active_il"):
+            baselines[name] = items
+        if name in (*POLICIES[4:], *EXPERIMENTS):
+            ref = "active_il" if name.startswith("active_il") else "general"
+            pairs = list(zip(baselines[ref], items, strict=True))
             result["perturbations"][name] = dict(
+                reference=ref,
                 changed=sum(choice(a) != choice(b) for a, b in pairs),
                 gate_changed=sum(a["kind"] != b["kind"] for a, b in pairs),
                 union=sum(a["kind"] != "wait" or b["kind"] != "wait" for a, b in pairs),
@@ -160,7 +197,7 @@ def report():
     (OUTPUT / "summary.json").write_text(json.dumps(result, indent=2, allow_nan=False))
 
 
-def deck_smoke():
+def deck_smoke(variant="general", sample=False):
     """Check both hands of each configured deck. Synthetic inputs, no game metrics."""
     from clashroyalebuildabot import Cards
     from clashroyalebuildabot.game import ScreenName, State
@@ -170,9 +207,9 @@ def deck_smoke():
     from .vision import CardState, GameState, TowerState
 
     presets = tomllib.loads((ROOT.parent / "clients.toml").read_text(encoding="utf8"))["decks"]
-    with closing(Bridge("general")) as bridge:
+    with closing(Bridge(variant)) as bridge:
         for label, cards in presets.items():
-            policy = FirstLightPolicy(cards, bridge=bridge)
+            policy = FirstLightPolicy(cards, variant, bridge=bridge, sample=sample)
             outputs = []
             for repeat in range(2):
                 policy.start(f"{label}-{repeat}")
@@ -199,21 +236,73 @@ def deck_smoke():
                 policy.end("smoke")
             if outputs[0] != outputs[1]:
                 raise RuntimeError("Episode reset did not reproduce the same trajectory")
-            print(label, "8/8 visible candidate slots, repeat OK")
+            print(variant, "sample" if sample else "argmax", label, "8/8 visible candidate slots, repeat OK")
+
+
+def deployment_smoke():
+    """Exercise both live GPU workers on a fixed scene, without Android input."""
+    from dataclasses import replace
+
+    game = GAMES[2]
+    path = ROOT / "m53_frames" / (game + ".jsonl")
+    row = next(obj for obj in map(json.loads, path.read_text().splitlines()) if obj["frame_id"] == 862)
+    # Seeds chosen to exercise an infrequent branch. Never use this mock
+    # trajectory for policy comparisons or as a source of training data.
+    for variant, seed in (("general", 96), ("active_il", 42)):
+        state = restore(row["state"])
+        state.elixir = 10
+        policy = FirstLightPolicy(deck(game), variant, sample=True, seed=seed, read_only=False)
+        with closing(Session(policy)) as session:
+            receipt = expected = None
+            for frame in range(1, 25):
+                now = (frame - 1) / 4
+                state.vision = replace(state.vision, captured_s=now, elixir=10., time_left=150.)
+                out = session.step(Observation(frame, state, now), receipt)
+                if expected is not None:
+                    if out.get("receipt_status") != "confirmed":
+                        raise RuntimeError("Missing deployment acknowledgement")
+                    if out.get("receipt_index") == 1:
+                        print(variant, "two simulated confirmations, seed", seed)
+                        break
+                    if out.get("sequence_index") != 1 or out["actions"] != [expected]:
+                        raise RuntimeError("Continuation lost or substituted")
+                if out["kind"] == "wait":
+                    receipt = None
+                    continue
+                if out["kind"] != "play":
+                    raise RuntimeError(f"Invalid play: {out}")
+                if len(out["actions"]) == 2:
+                    expected = out["actions"][1]
+                receipt = Receipt(frame + 1, Play(*out["actions"][0]), "confirmed")
+            else:
+                raise RuntimeError(f"No verified double deployment for {variant} on this runtime")
 
 
 if __name__ == "__main__":
     logger.remove()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("names", nargs="*")
+    parser.add_argument("--extended", action="store_true", help="Use all seven recordings from m5_frames --extended")
     args = parser.parse_args()
+    if args.extended:
+        GAMES = GAMES + HOLDOUT
+        FRAMES = ROOT / "m52_verified_frames"
+        OUTPUT = ROOT / "m52_verified_probe"
     OUTPUT.mkdir(exist_ok=True)
-    for name in args.names or (*POLICIES, "report"):
+    defaults = EXTENDED if args.extended else POLICIES
+    for name in args.names or (*defaults, "report"):
         if name == "report":
-            report()
+            report(defaults)
+        elif name == "deployments":
+            deployment_smoke()
         elif name == "decks":
-            deck_smoke()
-        elif name in POLICIES:
+            if args.extended:
+                for variant in ("general", "active_il"):
+                    for sampling in (False, True):
+                        deck_smoke(variant, sampling)
+            else:
+                deck_smoke()
+        elif name in (*POLICIES, *EXPERIMENTS):
             run(name)
         else:
             parser.error(name)

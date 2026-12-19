@@ -1,5 +1,5 @@
 """Device-independent policies, a shared legality check and episode boundaries."""
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Protocol
 import time
 
@@ -16,6 +16,7 @@ class Observation:
     state: State
     capture_s: float | None
     rgb: np.ndarray | None = field(default=None, repr=False, compare=False)
+    allow_play: bool = True
 
     @property
     def game_state(self):
@@ -69,12 +70,12 @@ class Rules:
         pass
 
 
-def make_policy(name, deck, variant="general", *, allow_experimental=False) -> Policy:
+def make_policy(name, deck, variant="general", *, allow_experimental=False, sample=False, seed=42) -> Policy:
     if name in ("crbab", "scoring"):
         return Rules(ScoringPolicy(actions_for_deck(deck)))
     if name == "firstlight":
         from .firstlight_adapter import FirstLightPolicy
-        return FirstLightPolicy(deck, variant, read_only=not allow_experimental)
+        return FirstLightPolicy(deck, variant, read_only=not allow_experimental, sample=sample, seed=seed)
     if name == "katacr":
         from .kata_adapter import KataPolicy
         return KataPolicy(deck)
@@ -134,7 +135,9 @@ class Session:
         t0 = time.perf_counter_ns()
         if receipt is not None:
             self.policy.feedback(receipt)
-        self.policy.observe(obs)
+        # A recurrent policy must see the frame during confirmation, but
+        # it must not record a second deployment while input is blocked.
+        self.policy.observe(obs if decide else replace(obs, allow_play=False))
         if not decide or (obs.game_state is not None and not obs.game_state.hand_stable):
             return None
         item = review(state, self.policy.decide())

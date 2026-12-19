@@ -49,6 +49,49 @@ def test_unit_strip_requires_badge_and_unique_association():
     assert extract_bars(rgb, s)[1]["units"] == 1
 
 
+def test_small_enemy_strip_needs_badge_and_cannot_leak_to_allies():
+    from royale.bars import unit_health
+    rgb = np.zeros((652, 368, 3), np.uint8)
+    s = battle()
+    soldier = UnitDetection(Units.SKELETON, Position(.92, 3, 12))
+    s.enemies = [soldier]
+    s.allies = [soldier]
+    rgb[306:310, 92:97] = (229, 61, 86)
+    rgb[306:310, 97:102] = (75, 36, 49)
+    assert unit_health(rgb, s) == {}
+    rgb[305:311, 83:89] = 231
+    assert unit_health(rgb, s)[1][0] == pytest.approx(.5)
+    assert set(unit_health(rgb, s)) == {1}
+    rgb[306:310, 92:102] = (229, 61, 86)
+    assert unit_health(rgb, s) == {}
+
+
+def test_impact_flash_and_depleted_track():
+    from royale.bars import unit_health
+    rgb = np.zeros((652, 368, 3), np.uint8)
+    state = battle()
+    state.enemies = [UnitDetection(Units.HOG_RIDER, Position(.92, 3, 12))]
+    rgb[305:311, 83:88] = 230
+    rgb[306:310, 92:112] = (83, 38, 48)
+    assert not unit_health(rgb, state)
+    rgb[306:310, 92:102] = (252, 235, 243)
+    assert unit_health(rgb, state)[0][0] == pytest.approx(.5, abs=.06)
+    rgb[306:310, 93:102] = (83, 38, 48)
+    assert 0 < unit_health(rgb, state)[0][0] < .1
+
+
+def test_raised_tower_hud_needs_both_tracks_and_no_ordinary_tracks():
+    from royale.bars import raised_enemy_hud
+    rgb = np.zeros((652, 368, 3), np.uint8)
+    rgb[83:88, 73:115] = (231, 59, 82)
+    assert not raised_enemy_hud(rgb)
+    rgb[83:88, 266:308] = (231, 59, 82)
+    assert raised_enemy_hud(rgb)
+    assert extract_bars(rgb, battle())[1]["towers"] == 2
+    rgb[98:103, 266:308] = (231, 59, 82)
+    assert not raised_enemy_hud(rgb)
+
+
 def test_enemy_tower_height_is_anchored_to_track():
     from royale.bars import _tower_box, TOWERS
     rgb = np.zeros((652, 368, 3), np.uint8)

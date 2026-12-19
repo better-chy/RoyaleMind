@@ -108,6 +108,7 @@ def record(args, config, cards):
         "observed_language": None, "configured_deck": config["deck"],
         "observed_deck": None, "frame_size": INPUT, "source": args.command,
         "policy": args.policy, "shadow_policy": args.shadow_policy,
+        "firstlight_decode": {"sample": args.sample, "seed": args.seed},
         "firstlight_variant": args.firstlight_variant if "firstlight" in (args.policy, args.shadow_policy) else None,
         "purpose": "diagnostic", "native_frames": False,
     }
@@ -162,12 +163,16 @@ def record(args, config, cards):
     detector = ButtonDetector() if review_enabled else None
     metadata["lobby_review_shifts"] = lobby.SHIFTS if review_enabled else []
     with ExitStack() as stack:
-        primary = stack.enter_context(closing(Session(make_policy(args.policy, config["deck"], args.firstlight_variant))))
+        primary = stack.enter_context(closing(Session(make_policy(
+            args.policy, config["deck"], args.firstlight_variant, sample=args.sample, seed=args.seed,
+        ))))
         if args.policy in ("katacr", "firstlight"):
             metadata["checkpoint_sha256"] = primary.policy.bridge.fingerprint
         comparison = None
         if args.shadow_policy:
-            comparison = stack.enter_context(closing(Session(make_policy(args.shadow_policy, config["deck"], args.firstlight_variant))))
+            comparison = stack.enter_context(closing(Session(make_policy(
+                args.shadow_policy, config["deck"], args.firstlight_variant, sample=args.sample, seed=args.seed,
+            ))))
             if args.shadow_policy in ("katacr", "firstlight"):
                 metadata["shadow_checkpoint_sha256"] = comparison.policy.bridge.fingerprint
         reader = stack.enter_context(closing(CalibratedStateReader(
@@ -222,6 +227,7 @@ def run_match(args, config, cards):
         "frame_size": INPUT,
         "source": "run",
         "policy": args.policy, "shadow_policy": args.shadow_policy,
+        "firstlight_decode": {"sample": args.sample, "seed": args.seed},
         "firstlight_variant": args.firstlight_variant if "firstlight" in (args.policy, args.shadow_policy) else None,
         "purpose": "m3_shadow" if args.shadow_policy else "m2_closed_loop",
         "native_frames": args.keep_native,
@@ -262,14 +268,16 @@ def run_match(args, config, cards):
     with ExitStack() as stack:
         policy = stack.enter_context(closing(make_policy(
             args.policy, config["deck"], args.firstlight_variant,
-            allow_experimental=args.allow_experimental,
+            allow_experimental=args.allow_experimental, sample=args.sample, seed=args.seed,
         )))
         if args.policy in ("katacr", "firstlight"):
             metadata["checkpoint_sha256"] = policy.bridge.fingerprint
         comparison = None
         with ExitStack() as initializing:
             if args.shadow_policy:
-                secondary = initializing.enter_context(closing(make_policy(args.shadow_policy, config["deck"], args.firstlight_variant)))
+                secondary = initializing.enter_context(closing(make_policy(
+                    args.shadow_policy, config["deck"], args.firstlight_variant, sample=args.sample, seed=args.seed,
+                )))
                 if args.shadow_policy in ("katacr", "firstlight"):
                     metadata["shadow_checkpoint_sha256"] = secondary.bridge.fingerprint
             recorder = stack.enter_context(closing(Recorder(args.out, metadata, args.overlay_every)))
@@ -311,6 +319,8 @@ def main():
     evaluation.add_argument("--out", type=Path, default=ROOT / "runs")
     for p in (live, auto, offline, evaluation):
         p.add_argument("--deck", help="Named preset in [decks] (default: top-level deck)")
+        p.add_argument("--sample", action="store_true", help="Sample from the FirstLight policy")
+        p.add_argument("--seed", type=int, default=42, help="FirstLight per-match sampling seed")
         p.add_argument("--firstlight-variant", choices=("general", "active_il"), default="general")
         p.add_argument("--policy", choices=("crbab", "scoring", "katacr", "firstlight"), default="crbab")
         p.add_argument("--shadow-policy", choices=("crbab", "scoring", "katacr", "firstlight"))
@@ -341,6 +351,10 @@ def main():
     auto.add_argument("--allow-experimental", action="store_true",
                       help="Explicitly unlock experimental policies (e.g. FirstLight) for live control")
     args = parser.parse_args()
+    if not 0 <= getattr(args, "seed", 0) < 2**64:
+        parser.error("--seed must be an unsigned 64-bit integer")
+    if getattr(args, "sample", False) and "firstlight" not in (args.policy, args.shadow_policy):
+        parser.error("--sample requires a FirstLight policy")
     if args.command == "run" and args.policy == "firstlight" and not args.allow_experimental:
         parser.error("FirstLight is read-only by default. Pass --allow-experimental to unlock live control, or use --shadow-policy firstlight")
     for key in ("policy", "shadow_policy"):

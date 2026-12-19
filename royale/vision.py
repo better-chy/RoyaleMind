@@ -4,6 +4,7 @@ from typing import Literal
 import math
 
 import numpy as np
+from .projectiles import Fireballs, Flight, Logs
 from .tracking import EntityTracker, UnitState, OpponentState, OpponentTracker
 from clashroyalebuildabot.detectors import elixir_reader as er
 
@@ -40,10 +41,12 @@ class GameState:
     time_left: float | None
     overtime: bool
     opponent: OpponentState = OpponentState()
+    flights: tuple[Flight, ...] = ()
 
     @classmethod
     def restore(cls, obj):
-        return cls(**{**obj, "opponent": OpponentState.restore(obj.get("opponent", {})),
+        return cls(**{**obj, "flights": tuple(Flight(**f) for f in obj.get("flights", ())),
+                      "opponent": OpponentState.restore(obj.get("opponent", {})),
                       "towers": {k: TowerState(**v) for k, v in obj["towers"].items()},
                       "cards": tuple(CardState(**v) for v in obj["cards"]),
                       "units": tuple(UnitState(**v) for v in obj["units"])})
@@ -188,6 +191,8 @@ class Vision:
 
     def reset(self):
         self.entities = EntityTracker()
+        self.fireballs = Fireballs()
+        self.logs = Logs()
         self.opponent = OpponentTracker()
         self.hand = HandTracker()
         self.meter = ElixirTracker()
@@ -198,8 +203,9 @@ class Vision:
         # Live policy and offline replay must use the same visually backed integer.
         state.elixir = self.meter.integer
         units = self.entities.update(state, rgb, now)
-        enemy = self.opponent.update(now, state.timer, units, getattr(state, "opponent_cards", ()),
-                                     getattr(state, "enemy_spells", ()))
+        flights = self.fireballs.update(rgb, now) + self.logs.update(rgb, now)
+        spells = (*getattr(state, "enemy_spells", ()), *(f.name for f in flights if f.enemy))
+        enemy = self.opponent.update(now, state.timer, units, getattr(state, "opponent_cards", ()), spells)
         left = state.timer.time_left
         return GameState(now, dict(towers), cards, units, self.hand.started, elixir, conf, source,
-                         left if math.isfinite(left) else None, state.timer.overtime, enemy)
+                         left if math.isfinite(left) else None, state.timer.overtime, enemy, flights)

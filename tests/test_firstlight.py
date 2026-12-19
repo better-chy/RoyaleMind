@@ -86,6 +86,29 @@ def test_session_reset_wait_and_no_repeat(variant):
     assert [op for op, _ in bridge.calls] == ["start", "step", "step", "end", "start", "step", "end"]
 
 
+def test_sampling_seed_sent_each_match_and_default_stays_read_only():
+    bridge = Bridge()
+    p = FirstLightPolicy(list(DECK), bridge=bridge, sample=True, seed=17)
+    assert p.read_only
+    p.start("first")
+    p.start("second")
+    assert [(m["sample"], m["seed"]) for op, m in bridge.calls if op == "start"] == [(True, 17)] * 2
+    p.close()
+
+
+def test_confirmation_frames_advance_memory_with_wait_only():
+    bridge = Bridge()
+    bridge.actions = []
+    session = Session(FirstLightPolicy(list(DECK), bridge=bridge))
+    obs = frame(1)
+    assert session.step(obs, decide=False) is None
+    assert bridge.calls[-1][1]["masks"] == {}
+    assert obs.allow_play
+    session.step(frame(2, .25))
+    assert bridge.calls[-1][1]["masks"]
+    session.close()
+
+
 def test_bad_action_or_stale_response():
     bridge = Bridge()
     session = Session(FirstLightPolicy(list(DECK), bridge=bridge))
@@ -123,3 +146,46 @@ def test_factory(monkeypatch):
     p_live = make_policy("firstlight", list(DECK), "active_il", allow_experimental=True)
     assert (not p_live.read_only) and p_live.variant == "active_il" and p_live.match is None
     p_live.close()
+
+
+def test_live_receipt_carries_across_clock_skip_once():
+    from clashroyalebuildabot.bot.plays import Play
+    from royale.policies import Receipt
+    bridge = Bridge()
+    session = Session(FirstLightPolicy(list(DECK), bridge=bridge, read_only=False))
+    bridge.actions = [[0, 3, 14], [1, 6, 20]]
+    assert session.step(frame(1))["card"] == "hog_rider"
+    assert bridge.calls[0][1]["live"]
+    receipt = Receipt(2, Play(0, 3, 14), "confirmed")
+    assert session.step(frame(2, .15), receipt)["skipped"] == "clock"
+    bridge.actions = [[1, 6, 20]]
+    assert session.step(frame(3, .3))["card"] == "fireball"
+    assert bridge.calls[-1][1]["receipt"] == {"action": [0, 3, 14], "status": "confirmed"}
+    bridge.actions = []
+    session.step(frame(4, .6), decide=False)
+    assert bridge.calls[-1][1]["receipt"] is None
+    assert not bridge.calls[-1][1]["allow_play"]
+    session.policy.feedback(Receipt(5, Play(1, 6, 20), "timeout"))
+    session.start("next")
+    assert session.step(frame(1))["kind"] == "wait"
+    assert bridge.calls[-1][1]["receipt"] is None
+    session.close()
+
+
+def test_interruption_after_early_confirmation_locks_continuation_only():
+    from clashroyalebuildabot.bot.plays import Play
+    from royale.policies import Receipt
+    bridge = Bridge()
+    session = Session(FirstLightPolicy(list(DECK), bridge=bridge, read_only=False))
+    bridge.actions = [[0, 3, 14], [1, 6, 20]]
+    session.step(frame(1))
+    session.step(frame(2, .1), Receipt(2, Play(0, 3, 14), "confirmed"))
+    session.policy.interrupt_pending()
+    bridge.actions = []
+    session.step(frame(3, .25))
+    packet = bridge.calls[-1][1]
+    assert packet["receipt"]["status"] == "confirmed"
+    assert not packet["masks"] and not packet["allow_play"]
+    session.step(frame(4, .5))
+    assert bridge.calls[-1][1]["masks"]
+    session.close()

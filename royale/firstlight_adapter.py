@@ -87,6 +87,8 @@ def encode(obs):
         raise ValueError("FirstLight needs M4 vision. Re-read legacy frames with royale.m5_frames")
     # Bit sets are row-major, y=0 at home. The worker also applies the native mask.
     masks = {}
+    if not obs.allow_play:
+        return dict(game=asdict(game), masks=masks)
     for i, card in affordable_hand(obs.state):
         slot = game.cards[i + 1]
         if (
@@ -105,12 +107,14 @@ def encode(obs):
 class FirstLightPolicy:
     read_only = True
 
-    def __init__(self, deck, variant="general", bridge=None, *, probe="base", read_only=True):
+    def __init__(self, deck, variant="general", bridge=None, *, probe="base", read_only=True, sample=False, seed=42):
         if len(set(deck)) != 8 or len(deck) != 8 or variant not in MODELS:
             raise ValueError("Expected eight unique cards and a supported FirstLight checkpoint")
         self.deck = list(deck)
         self.variant = variant
         self.probe = probe
+        self.sample = sample
+        self.seed = seed
         self.read_only = bool(read_only)
         self.bridge = bridge or Bridge(variant)
         self.match = None
@@ -126,11 +130,15 @@ class FirstLightPolicy:
         self.end("reset")
         self.clock = DecisionClock()
         self.decision = None
+        self.receipt = None
+        self.interrupted = False
         start = self.bridge.call(
             "start",
             match=str(match),
             deck=self.deck,
             probe=self.probe,
+            live=not self.read_only,
+            sample=self.sample, seed=self.seed,
             card_ids={c.name: c.id_ for c in Cards.all()},
         )
         if "cold_ms" in start:
@@ -146,13 +154,18 @@ class FirstLightPolicy:
             self.decision = Decision(details={"skipped": "clock"})
             return
         packet = encode(obs)
+        if not self.read_only:
+            packet.update(receipt=self.receipt, allow_play=obs.allow_play and not self.interrupted)
+            if self.interrupted:
+                packet["masks"] = {}
+            self.interrupted = False
         reply = self.bridge.call("step", match=self.match, tick=tick, **packet)
+        self.receipt = None
         if (reply.pop("match"), reply.pop("tick")) != (self.match, tick):
             raise RuntimeError("Stale FirstLight reply")
         actions = reply.pop("actions")
         play = None
-        if actions:
-            slot, x, y = actions[0]
+        for slot, x, y in actions:
             if (
                 not all(type(i) is int for i in (slot, x, y))
                 or not 0 <= slot < 4
@@ -160,7 +173,8 @@ class FirstLightPolicy:
                 or not 0 <= y < 32
             ):
                 raise ValueError("Invalid FirstLight action")
-            play = Play(slot, x, y)
+        if actions:
+            play = Play(*actions[0])
         self.decision = Decision(play, dict(tick=tick, actions=actions, variant=self.variant, **reply))
 
     def decide(self):
@@ -168,9 +182,20 @@ class FirstLightPolicy:
             raise RuntimeError("No observation yet")
         return self.decision
 
+    def interrupt_pending(self):
+        # A confirmed first card can be buffered between ticks when
+        # the screen disappears. Keep its receipt, cancel the remainder.
+        if self.match is not None and not self.read_only:
+            self.interrupted = True
+
     def feedback(self, receipt):
-        # SessionV4 advances its own previous-action state. Never replay another actor's taps.
-        pass
+        # A receipt can arrive between two 250 ms decision ticks.
+        # Shadow and replay observe other actors and must ignore their taps.
+        if not self.read_only:
+            if self.receipt is not None:
+                raise RuntimeError("Duplicate FirstLight receipt")
+            play = receipt.play
+            self.receipt = dict(status=receipt.status, action=[play.hand_index, play.tile_x, play.tile_y])
 
     def end(self, reason):
         if self.match is not None:

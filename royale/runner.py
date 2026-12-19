@@ -197,6 +197,10 @@ class MatchRunner:
         stop_after_record: str | None = None
 
         try:
+            if not battle:
+                interrupt = getattr(self.session.policy, "interrupt_pending", None)
+                if interrupt:
+                    interrupt()
             if state is None:
                 return
 

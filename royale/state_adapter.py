@@ -38,6 +38,7 @@ from clashroyalebuildabot.utils.image import crop
 
 from .layout import LayoutProfile, MUMU_FULLSCREEN, UPSTREAM_AVD
 from .vision import TowerState, Vision
+from .bars import raised_enemy_hud
 
 
 class CalibratedScreenDetector(ScreenDetector):
@@ -117,6 +118,7 @@ class CalibratedTowerHPReader(TowerHPReader):
         self._read_at = {}
         self._last_frame = None
         self._active = set()
+        self._raised_enemy = False
         self._badge_candidates = {}
         self._king_levels = {}
         self.evidence = {}
@@ -176,8 +178,20 @@ class CalibratedTowerHPReader(TowerHPReader):
             if now < self._last_frame:
                 self.reset()
         self._last_frame = now
+        # Latch for the match so the surviving tower remains readable
+        # after the other disappears. Never shift the arena or tap grid.
+        if self.profile == MUMU_FULLSCREEN and not self._raised_enemy and raised_enemy_hud(image):
+            self._raised_enemy = True
+
+        def region(name, box):
+            if self._raised_enemy and "enemy" in name:
+                offset = 9 if name.endswith("king") else 15
+                l, t, r, b = box
+                return crop(image, (l, t-offset, r, b-offset))
+            return crop(image, box)
+
         active = [
-            (name, crop(image, box))
+            (name, region(name, box))
             for name, box in self._tower_boxes.items()
             if not (
                 name in self._unseen_since

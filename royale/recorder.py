@@ -68,7 +68,7 @@ class Recorder:
         self.visualizer = Visualizer(False, False, True, str(self.preview),
                                      str(self.frames), self._save_preview)
         (self.path / "manifest.json").write_text(json.dumps({
-            **metadata, "session_id": self.path.name, "schema": 2, "vision_schema": 2,
+            **metadata, "session_id": self.path.name, "schema": 2, "vision_schema": 3,
             "started_utc": now.isoformat(), "input_enabled": self.input_enabled,
         }, indent=2, allow_nan=False), encoding="utf-8")
         self.log = (self.path / "events.jsonl").open("x", encoding="utf-8", buffering=1)

@@ -154,11 +154,13 @@ def evaluate(args, deck):
     with ExitStack() as stack:
         sessions = {}
         for name in names:
-            policy = make_policy(name, deck, getattr(args, "firstlight_variant", "general"))
+            policy = make_policy(name, deck, getattr(args, "firstlight_variant", "general"),
+                                 sample=getattr(args, "sample", False), seed=getattr(args, "seed", 42))
             session = sessions[name] = Session(policy)
             stack.callback(session.close)
             if name == "firstlight":
-                metadata[name] = {**policy.bridge.info, "variant": policy.variant}
+                metadata[name] = {**policy.bridge.info, "variant": policy.variant,
+                                  "sample": policy.sample, "seed": policy.seed}
             if name == "katacr":
                 metadata["katacr"] = {**policy.bridge.info, "fingerprint": policy.bridge.fingerprint}
         (output / "manifest.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")

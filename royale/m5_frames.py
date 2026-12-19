@@ -1,5 +1,6 @@
 """Re-read M5 native battle images once, with no Android connection."""
 
+import argparse
 from contextlib import closing
 import hashlib
 import json
@@ -22,6 +23,9 @@ GAMES = (
     "20261217T071119Z-be415e80",
     "20261217T071717Z-9280313b",
 )
+
+
+HOLDOUT = ("20261217T150611Z-bdcb24ef", "20261217T151008Z-0cb924fe")
 
 
 def native(game, row):
@@ -79,7 +83,11 @@ def prepare(game, output):
 
 if __name__ == "__main__":
     logger.remove()
-    output = ROOT / "m5_frames"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--extended", action="store_true", help="Include the two FirstLight games")
+    parser.add_argument("--output", type=Path, help="Write a separate replay set without replacing the baseline")
+    args = parser.parse_args()
+    output = args.output or ROOT / ("m52_verified_frames" if args.extended else "m5_frames")
     output.mkdir(exist_ok=True)
-    for game in GAMES:
+    for game in GAMES + (HOLDOUT if args.extended else ()):
         prepare(game, output)
