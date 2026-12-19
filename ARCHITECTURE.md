@@ -508,6 +508,8 @@ python -m pytest -q
 
 2026-12-18 新增[可选 TensorRT FP16 前向与配对复测](M6_TRT.md)。默认仍用原 PyTorch 检测器做离线基准。
 
+2026-12-19 新增[冻结候选](M6_FREEZE.md)和[独立新局双影子](M6_HOLDOUT.md)。`m6_shadow` 通过单帧共享内存把原图交给独立的 `m6_worker`，在 CPU 读屏时并发执行 26s TRT。仅候选读屏器通过可选测量函数使用 `m6_owner` 的血条分配，原版读屏器仍用 `bars.unit_health`。`m6_assess` 独立读取封存预测和 owner 标签计分。
+
 | 步骤 | 模块 | 输入与输出 |
 |---|---|---|
 | 抽样和标注 | `m6_sample`、`m6_data` | 从原始对局中按整局划分，再抽取训练、验证和诊断画面 |

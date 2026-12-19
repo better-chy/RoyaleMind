@@ -11,6 +11,7 @@ import numpy as np
 
 from .m6_eval import match
 from .m6_owner import SMALL
+from .m6_sample import read
 
 
 def wilson(k, n):
@@ -149,6 +150,34 @@ def evaluate(samples, labels, predicted):
     return result
 
 
+def verify_sources(handoff, samples, predicted):
+    """Audit recorded PTS and original frame identity before joining labels."""
+    root = handoff.parent.parent
+    for game in {s["game"] for s in samples}:
+        if Path(game).name != game or not game.startswith("20"):
+            raise ValueError("Invalid recording directory")
+        events = read(root / game / "events.jsonl")
+        by_id = {e["frame_id"]: e for e in events}
+        if len(events) != len(by_id):
+            raise ValueError("Duplicate event")
+        for s in samples:
+            if s["game"] != game:
+                continue
+            fid = s["frame_id"]
+            row = predicted[game, fid]
+            event = by_id[fid]
+            if (s["sha256"] != event["native_sha256"]
+                    or row["pts"] != event["device_capture_s"]
+                    or any(row["recorded"][k] != event["state"][k] for k in ("allies", "enemies"))):
+                raise ValueError(f"Changed event {game}/{fid}")
+            for mode in ("m53", "candidate"):
+                branch = row[mode]
+                sources = {i for i, u in enumerate(branch["units"]) if u["hp_source"] == "rgb"}
+                if (len(branch["direct"]) != len(sources)
+                        or {d["unit"] for d in branch["direct"]} != sources):
+                    raise ValueError("Direct outputs differ from policy input")
+
+
 def assess(directory, handoff):
     data = (directory / "predictions.jsonl").read_bytes()
     meta = json.loads((directory / "summary.json").read_text(encoding="utf8"))
@@ -160,9 +189,10 @@ def assess(directory, handoff):
     predicted = {(r["game"], r["frame_id"]): r for r in rows}
     if len(rows) != len(predicted):
         raise ValueError("Duplicate predictions")
+    samples = [json.loads(s) for s in sample.splitlines() if s.strip()]
+    verify_sources(handoff, samples, predicted)
     labels = (handoff / "labels.jsonl").read_bytes()
-    scores = evaluate([json.loads(s) for s in sample.splitlines() if s.strip()],
-                      [json.loads(s) for s in labels.splitlines() if s.strip()], predicted)
+    scores = evaluate(samples, [json.loads(s) for s in labels.splitlines() if s.strip()], predicted)
     scores["labels_sha256"] = hashlib.sha256(labels).hexdigest()
     with (directory / "scores.json").open("x", encoding="utf8") as f:
         json.dump(scores, f, indent=2, allow_nan=False)
