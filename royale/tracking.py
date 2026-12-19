@@ -24,7 +24,8 @@ class UnitState:
 
 
 class EntityTracker:
-    def __init__(self):
+    def __init__(self, measure=None):
+        self.measure = measure
         self.tracks = {}
         self.next_id = 1
         self.anchors = {}
@@ -85,7 +86,8 @@ class EntityTracker:
             if row.entity_id in self.anchors and now - self.tracks[row.entity_id][0] <= .35
         }
         anchors = {}
-        health = unit_health(rgb, state, previous=previous, anchors=anchors)
+        measure = self.measure or unit_health
+        health = measure(rgb, state, previous=previous, anchors=anchors)
         self.anchors = {}
         for i, row in enumerate(rows):
             if row.entity_id is None:

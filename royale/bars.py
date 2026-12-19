@@ -364,12 +364,14 @@ def _measure(patch, enemy, *, flashes=False):
     return None
 
 
-def unit_health(ref, state, *, previous=None, anchors=None):
+def unit_health(ref, state, *, previous=None, anchors=None, direct=None):
     """Measure the fraction of the visible RGB track filled, excluding badge and outline."""
     health, readings = {}, {}
     for _, source, box, side, score in _matched_strips(
         ref, state, readings=readings, previous=previous, anchors=anchors
     ):
         ratio, quality = readings[side, box]
+        if direct is not None:
+            direct.append(dict(unit=source, box=box, hp=ratio, enemy=bool(side)))
         health[source] = ratio, round(float(quality*(.9-score/100)), 3)
     return health
