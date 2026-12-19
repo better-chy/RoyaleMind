@@ -504,7 +504,7 @@ python -m pytest -q
 
 ## M6 离线视觉试验（2026-12-18）
 
-[首轮分组结果](README.md#m6-results)使用历史录像。实机主控不加载 M6 权重。评估不触发 ADB 操作，不改变两个 FirstLight 策略的动作历史。
+[首轮分组结果](README.md#m6-results)使用历史录像。另见[两款模型的五轮 FP32 基线与验收交接](M6_BASELINE.md)。实机主控不加载 M6 权重。评估不触发 ADB 操作，不改变两个 FirstLight 策略的动作历史。
 
 | 步骤 | 模块 | 输入与输出 |
 |---|---|---|
