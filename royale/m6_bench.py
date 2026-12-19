@@ -1,14 +1,16 @@
-"""Measure warm M6 PyTorch inference on the 200 historical development frames."""
+"""Measure warm M6 inference on the 200 historical development frames."""
 
 import argparse
 import json
-from time import perf_counter_ns
 
 import cv2
 import numpy as np
 
+from .m6_detector import Detector
+from .m6_detector import predict as predict  # Keep the original profiling entry point.
 from .m6_sample import DEV, OUT, RUNS, read, write
 from .m6_train import setup
+from .m6_trt import MODELS
 
 
 def frames():
@@ -25,49 +27,28 @@ def frames():
         yield image[64:1024]
 
 
-def predict(model, image, torch):
-    torch.cuda.synchronize(0)
-    start = perf_counter_ns()
-    result = model.predict(
-        image, device=0, imgsz=960, rect=False, conf=0.1, verbose=False, half=False
-    )[0]
-    data = result.boxes.data.cpu().tolist()
-    torch.cuda.synchronize(0)
-    wall_ms = (perf_counter_ns() - start) / 1e6
-    boxes = [
-        {
-            "box": [round(x), round(y) + 64, round(r), round(b) + 64],
-            "conf": score,
-            "cls": int(cls),
-        }
-        for x, y, r, b, score, cls in data
-    ]
-    return {"detections": boxes, "speed": dict(result.speed, wall_ms=wall_ms)}
-
-
-def benchmark(tag, repeats):
+def benchmark(tag, repeats, engines=None):
     if repeats < 1 or not tag.replace("_", "").isalnum():
         raise ValueError("Use a positive repeat count and a simple output tag")
     dest = OUT / "bench" / tag
     dest.mkdir(parents=True, exist_ok=False)
     images = list(frames())
     yolo, torch = setup()
-    models = {
-        name: yolo(str(OUT / "models" / f"pilot_{name}/weights/best.pt"))
-        for name in ("yolo11s", "yolo26s")
-    }
-    for model in models.values():
+    models = {}
+    for name in MODELS:
+        models[name] = Detector(name, yolo, torch)
+        if engines is not None:
+            # Keep pairs adjacent and reverse the order each round. Never time a fallback.
+            models[name + "_trt"] = Detector(name, yolo, torch, engines, strict=True)
+    for detector in models.values():
         for image in images[:20]:
-            predict(model, image, torch)
-        if model.predictor.model.fp16:
+            detector(image)
+        if not detector.trt and detector.model.predictor.model.fp16:
             raise RuntimeError("Expected FP32")
     summary = []
     for run in range(1, repeats + 1):
         for name in (models if run % 2 else reversed(models)):
-            rows = [
-                dict(id=i, **predict(models[name], image, torch))
-                for i, image in enumerate(images)
-            ]
+            rows = [dict(id=i, **models[name](im)) for i, im in enumerate(images)]
             write(dest / f"{name}_{run}.jsonl", rows)
             stats = {
                 key: np.percentile([r["speed"][key] for r in rows], [50, 95]).tolist()
@@ -82,5 +63,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="New directory name under runs/m6/bench")
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--engines", help="Also measure TRT engines from this directory")
     args = parser.parse_args()
-    benchmark(args.tag, args.repeats)
+    benchmark(args.tag, args.repeats, args.engines)

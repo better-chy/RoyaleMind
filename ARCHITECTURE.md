@@ -506,6 +506,8 @@ python -m pytest -q
 
 [首轮分组结果](README.md#m6-results)使用历史录像。另见[两款模型的五轮 FP32 基线与验收交接](M6_BASELINE.md)。实机主控不加载 M6 权重。评估不触发 ADB 操作，不改变两个 FirstLight 策略的动作历史。
 
+2026-12-18 新增[可选 TensorRT FP16 前向与配对复测](M6_TRT.md)。默认仍用原 PyTorch 检测器做离线基准。
+
 | 步骤 | 模块 | 输入与输出 |
 |---|---|---|
 | 抽样和标注 | `m6_sample`、`m6_data` | 从原始对局中按整局划分，再抽取训练、验证和诊断画面 |
