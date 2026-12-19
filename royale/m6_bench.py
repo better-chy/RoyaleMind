@@ -8,23 +8,19 @@ import numpy as np
 
 from .m6_detector import Detector
 from .m6_detector import predict as predict  # Keep the original profiling entry point.
-from .m6_sample import DEV, OUT, RUNS, read, write
+from .m6_sample import OUT, RUNS, development, native_rgb, records, write
 from .m6_train import setup
 from .m6_trt import MODELS
 
 
 def frames():
-    sample = read(OUT / "sample.jsonl")
-    if len(sample) != 200 or [s["game"].split("-")[-1] for s in sample] != [
-        game for game in DEV for _ in range(25)
-    ]:
-        raise ValueError("Expected the original M6 development manifest")
-    for i, row in enumerate(sample):
-        path = RUNS / row["game"] / f"native/{row['frame_id']:06d}.png"
-        image = cv2.imread(str(path))
-        if row["id"] != i or image is None or image.shape != (1280, 720, 3):
-            raise ValueError(f"Invalid sample {i} at {path}")
-        yield image[64:1024]
+    game = None
+    for row in development():
+        if game != row["game"]:
+            game = row["game"]
+            events = {e["frame_id"]: e for e in records(game)}
+        rgb = native_rgb(RUNS, game, events[row["frame_id"]])
+        yield cv2.cvtColor(rgb[64:1024], cv2.COLOR_RGB2BGR)
 
 
 def benchmark(tag, repeats, engines=None):

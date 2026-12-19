@@ -3,7 +3,6 @@
 import argparse
 import json
 
-import cv2
 import numpy as np
 
 from .bars import _matched_strips
@@ -11,7 +10,7 @@ from .evaluation import restore
 from .m6_data import union
 from .m6_eval import match, score
 from .m6_native import fit, masks
-from .m6_sample import OUT, RUNS, read, records
+from .m6_sample import OUT, RUNS, development, native_rgb, read, records
 
 
 def read_crop(rgb, box):
@@ -51,7 +50,7 @@ def attach(candidates, state):
 
 
 def compare(name, threshold=0.25):
-    rows = read(OUT / "diag.jsonl")
+    rows = development()
     preds = read(OUT / (name + ".jsonl"))
     if [p["id"] for p in preds] != [row["id"] for row in rows] or len(preds) != 200:
         raise ValueError("Prediction manifest mismatch")
@@ -66,10 +65,7 @@ def compare(name, threshold=0.25):
             for d in pred["detections"]
             if d["cls"] == 0 and d["conf"] >= threshold
         ]
-        rgb = cv2.imread(
-            str(RUNS / row["game"] / f"native/{row['frame_id']:06d}.png"),
-            cv2.IMREAD_COLOR_RGB,
-        )
+        rgb = native_rgb(RUNS, game, games[game][row["frame_id"]])
         measured = [
             v for item in boxes if (v := read_crop(rgb, item["box"])) is not None
         ]

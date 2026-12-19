@@ -3,14 +3,15 @@
 import warnings
 from time import perf_counter_ns
 
-from .m6_trt import check_backend, engine_path, weights
+from .m6_trt import check_backend, engine_path, predictor_for, weights
 
 
-def predict(model, image, torch):
+def predict(model, image, torch, *, predictor=None):
     torch.cuda.synchronize(0)
     start = perf_counter_ns()
     result = model.predict(
-        image, device=0, imgsz=960, rect=False, conf=0.1, verbose=False, half=False
+        image, device=0, imgsz=960, rect=False, conf=0.1, verbose=False, half=False,
+        predictor=predictor,
     )[0]
     data = result.boxes.data.cpu().tolist()
     torch.cuda.synchronize(0)
@@ -38,7 +39,9 @@ class Detector:
         self.checked = False
         if self.trt:
             try:
-                self.model = yolo(str(engine_path(name, engines)), task="detect")
+                path, digest = engine_path(name, engines)
+                self.predictor = predictor_for(path, digest)
+                self.model = yolo(str(path), task="detect")
             except Exception as error:
                 if strict:
                     raise
@@ -47,15 +50,20 @@ class Detector:
             self.model = yolo(str(self.pt))
 
     def _fallback(self, error):
+        # Quarantine first. A failed .pt load must never expose the old engine.
+        self.model = None
+        self.checked = False
         warnings.warn(f"TensorRT disabled, using {self.pt}: {error}", RuntimeWarning)
-        self.trt = False
         self.model = self.yolo(str(self.pt))
+        self.trt = False
 
     def __call__(self, image):
+        if self.model is None:
+            raise RuntimeError("Detector unusable after backend failure")
         if not self.trt:
             return predict(self.model, image, self.torch)
         try:
-            row = predict(self.model, image, self.torch)
+            row = predict(self.model, image, self.torch, predictor=self.predictor)
             # The engine and its execution context are lazy-loaded on first use.
             if not self.checked:
                 check_backend(self.model.predictor.model.backend)
@@ -63,6 +71,7 @@ class Detector:
             return row
         except Exception as error:
             if self.strict:
+                self.model = None
                 raise
             self._fallback(error)
         return predict(self.model, image, self.torch)

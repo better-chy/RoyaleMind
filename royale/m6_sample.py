@@ -1,10 +1,15 @@
 """Build a deterministic development sample, never a held-out test."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 RUNS = Path(__file__).resolve().parents[1] / "runs"
 OUT = RUNS / "m6"
+FROZEN = {
+    "sample": "6d11298bfe7805519c141e36a1339ee247c0cca4e768ec189be0d53436d81bd0",
+    "diag": "5b5328a3ed26f670a467893305ade8d52fde3c8364c903de447d92909903d9e3",
+}
 DEV = (
     "4ba0fda6",
     "142cdf7a",
@@ -15,6 +20,39 @@ DEV = (
     "0cb924fe",
     "042dbcbf",
 )
+
+
+def frozen(kind):
+    data = (OUT / f"{kind}.jsonl").read_bytes()
+    if sha256(data).hexdigest() != FROZEN[kind]:
+        raise ValueError(f"Changed M6 development {kind}")
+    return [json.loads(line) for line in data.splitlines()]
+
+
+def development():
+    """Bind both old ID-only archives and new runs to the exact baseline."""
+    sample, rows = frozen("sample"), frozen("diag")
+    keys = [(r["game"], r["frame_id"]) for r in sample]
+    if len(set(keys)) != 200 or len(sample) != 200 or len(rows) != 200:
+        raise ValueError("Missing or duplicate development frame")
+    for i, (s, row) in enumerate(zip(sample, rows)):
+        if s["id"] != i or any(row[k] != s[k] for k in s):
+            raise ValueError(f"Stale M6 diagnostic at {i}")
+    return rows
+
+
+def native_rgb(root, game, event):
+    import cv2
+    import numpy as np
+
+    fid = event["frame_id"]
+    data = (root / game / f"native/{fid:06d}.png").read_bytes()
+    if sha256(data).hexdigest() != event["native_sha256"]:
+        raise ValueError(f"Damaged native image {game}/{fid}")
+    image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR_RGB)
+    if image is None or image.shape != (1280, 720, 3):
+        raise ValueError(f"Invalid native image {game}/{fid}")
+    return image
 
 
 def read(path):
